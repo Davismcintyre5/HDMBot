@@ -8,6 +8,11 @@ const qrExports = new Map();
 const globals = new Map();
 const pairingCodes = new Map();
 
+// View-once media captured on arrival so `.vv` can reveal it later.
+const viewOnceCache = new Map();
+const VO_TTL_MS = 30 * 60 * 1000;
+const VO_MAX = 20; // keep small: videos can be large
+
 async function getGroupMeta(sock, groupJid) {
   const cached = groupCache.get(groupJid);
   if (cached && Date.now() - cached.at < env.GROUP_CACHE_TTL_MS) {
@@ -80,6 +85,28 @@ function clearChat(sessionId, chatJid) {
   messageCache.delete(`${sessionId}::${chatJid}`);
 }
 
+function cacheViewOnce(sessionId, msgId, entry) {
+  const now = Date.now();
+  for (const [k, v] of viewOnceCache) {
+    if (now - v.at > VO_TTL_MS) viewOnceCache.delete(k);
+  }
+  viewOnceCache.set(`${sessionId}::${msgId}`, { ...entry, at: now });
+  while (viewOnceCache.size > VO_MAX) {
+    viewOnceCache.delete(viewOnceCache.keys().next().value);
+  }
+}
+
+function getViewOnce(sessionId, msgId) {
+  const key = `${sessionId}::${msgId}`;
+  const e = viewOnceCache.get(key);
+  if (!e) return null;
+  if (Date.now() - e.at > VO_TTL_MS) {
+    viewOnceCache.delete(key);
+    return null;
+  }
+  return e;
+}
+
 function setQRExport(sessionId, qr) {
   qrExports.set(sessionId, { sessionId, qr, expiresAt: Date.now() + 60000 });
 }
@@ -123,6 +150,9 @@ function clearSession(sessionId) {
   cooldowns.forEach((_, key) => {
     if (key.startsWith(`${sessionId}::`)) cooldowns.delete(key);
   });
+  viewOnceCache.forEach((_, key) => {
+    if (key.startsWith(`${sessionId}::`)) viewOnceCache.delete(key);
+  });
   qrExports.delete(sessionId);
 }
 
@@ -136,6 +166,8 @@ module.exports = {
   cacheMessage,
   findMessage,
   clearChat,
+  cacheViewOnce,
+  getViewOnce,
   setQRExport,
   getQRExport,
   getGlobalSetting,

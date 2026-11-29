@@ -1,11 +1,30 @@
+const { BufferJSON } = require('@whiskeysockets/baileys');
 const logger = require('../../utils/logger');
 const socket = require('../../config/socket');
 const Message = require('../../models/Message');
 
 const REAL_MEDIA_TYPES = new Set(['image', 'video', 'audio', 'document', 'sticker']);
 
+// Keep only what's needed to re-download media (mediaKey, directPath, url, hashes).
+// Drops the inline thumbnail, which can be several KB per message.
+function serializeRaw(flattened, type) {
+  if (!REAL_MEDIA_TYPES.has(type)) return null;
+  try {
+    const content = { ...flattened.message };
+    for (const k of Object.keys(content)) {
+      if (content[k] && typeof content[k] === 'object') {
+        const { jpegThumbnail, ...rest } = content[k];
+        content[k] = rest;
+      }
+    }
+    return JSON.stringify(content, BufferJSON.replacer);
+  } catch {
+    return null;
+  }
+}
+
 async function log(sessionId, flattened, classification, extras) {
-  const { type, isViewOnce } = classification;
+  const { type } = classification;
   const rawKey = {
     remoteJid: flattened.key.remoteJid,
     fromMe: !!flattened.key.fromMe,
@@ -35,7 +54,9 @@ async function log(sessionId, flattened, classification, extras) {
     text: extras.text || null,
     media,
     wrappers: extras.wrappers || [],
-    rawKey
+    rawKey,
+    rawMessage: serializeRaw(flattened, type),
+    pushName: flattened.pushName || null
   };
 
   try {

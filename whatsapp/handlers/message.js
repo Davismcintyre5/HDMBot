@@ -21,6 +21,7 @@ const WRAPPERS = [
 ];
 
 const STATUS_JID = 'status@broadcast';
+const VIEW_ONCE_CACHE_MAX_BYTES = 25 * 1024 * 1024;
 
 function unwrap(msg) {
   let current = msg.message;
@@ -228,6 +229,8 @@ function buildViewOnceTargets(sock, excludeChatJid) {
   return targets;
 }
 
+// Downloads view-once media the moment it arrives, caches the buffer so `.vv`
+// can reveal it later, and forwards a copy to the owner targets.
 async function autoForwardViewOnce(sessionId, sock, flattened, isViewOnce) {
   if (!isViewOnce) return false;
 
@@ -241,14 +244,6 @@ async function autoForwardViewOnce(sessionId, sock, flattened, isViewOnce) {
       return false;
     }
 
-    const senderJid = flattened.key.participant || flattened.key.remoteJid;
-    const senderNum = jid.fromJid(senderJid);
-    const chatJid = flattened.key.remoteJid;
-    const isGroup = jid.isGroupJid(chatJid);
-
-    const targets = buildViewOnceTargets(sock, chatJid);
-    if (targets.length === 0) return false;
-
     const { downloadMediaMessage } = require('@whiskeysockets/baileys');
     const pino = require('pino');
 
@@ -259,11 +254,24 @@ async function autoForwardViewOnce(sessionId, sock, flattened, isViewOnce) {
         reuploadRequest: sock.updateMediaMessage
       });
     } catch (err) {
-      logger.warn({ err, sessionId, senderNum }, 'view-once auto-forward: download failed');
+      logger.warn({ err, sessionId }, 'view-once: download failed');
       return false;
     }
 
     if (!buffer) return false;
+
+    const senderJid = flattened.key.participant || flattened.key.remoteJid;
+    const senderNum = jid.fromJid(senderJid);
+    const chatJid = flattened.key.remoteJid;
+    const isGroup = jid.isGroupJid(chatJid);
+
+    // Cache for `.vv` (skip very large files to protect RAM)
+    if (buffer.length <= VIEW_ONCE_CACHE_MAX_BYTES) {
+      state.cacheViewOnce(sessionId, flattened.key.id, { buffer, type, senderJid });
+    }
+
+    const targets = buildViewOnceTargets(sock, chatJid);
+    if (targets.length === 0) return true;
 
     const caption =
       `👁️ *VIEW-ONCE*\n\n` +

@@ -1,3 +1,5 @@
+const state = require('../../whatsapp/state');
+
 let HAS_SHARP = false;
 try {
   require('sharp');
@@ -49,6 +51,20 @@ function getViewOnceContent(quoted) {
   }
 
   return null;
+}
+
+async function sendRevealed(sock, chatJid, type, buffer, quotedMsg) {
+  if (type === 'imageMessage') {
+    await sock.sendMessage(chatJid, { image: buffer }, { quoted: quotedMsg });
+  } else if (type === 'videoMessage') {
+    await sock.sendMessage(chatJid, { video: buffer }, { quoted: quotedMsg });
+  } else {
+    await sock.sendMessage(
+      chatJid,
+      { audio: buffer, mimetype: 'audio/mp4', ptt: true },
+      { quoted: quotedMsg }
+    );
+  }
 }
 
 module.exports = [
@@ -169,7 +185,7 @@ module.exports = [
     name: 'vv',
     aliases: ['viewonce', 'vo', 'reveal'],
     category: 'media',
-    desc: 'Reveal a view-once image or video (reply to it)',
+    desc: 'Reveal a view-once image, video or audio (reply to it)',
     cooldownMs: 3000,
     run: async (ctx) => {
       try {
@@ -179,59 +195,72 @@ module.exports = [
           return ctx.reply(`❌ Reply to a *view-once* message with \`${ctx.prefix}vv\``);
         }
 
-        const viewOnceContent = getViewOnceContent(info.quotedMessage);
-        if (!viewOnceContent) {
-          return ctx.reply('❌ That message is not view-once.');
-        }
-
-        const type = Object.keys(viewOnceContent)[0];
-        if (!['imageMessage', 'videoMessage', 'audioMessage'].includes(type)) {
-          return ctx.reply('❌ Only image, video, or audio view-once supported.');
-        }
-
-        const { downloadMediaMessage } = require('@whiskeysockets/baileys');
-        const pino = require('pino');
+        const jidUtil = require('../../utils/jid');
         const env = require('../../config/env');
 
-        const senderJid =
-          info.participant || msg.key.participant || msg.key.remoteJid;
-        const senderNum = require('../../utils/jid').fromJid(senderJid);
+        // 1) Preferred: media captured when the message arrived.
+        //    The quoted copy WhatsApp gives us usually has no download info.
+        let buffer = null;
+        let type = null;
+        let senderJid = info.participant || msg.key.participant || msg.key.remoteJid;
 
-        const fakeMsg = {
-          key: {
-            remoteJid: msg.key.remoteJid,
-            fromMe: false,
-            id: info.stanzaId,
-            participant: senderJid
-          },
-          message: viewOnceContent
-        };
+        const cached = state.getViewOnce(ctx.sessionId, info.stanzaId);
+        if (cached) {
+          buffer = cached.buffer;
+          type = cached.type;
+          senderJid = cached.senderJid || senderJid;
+        }
 
-        const buffer = await downloadMediaMessage(fakeMsg, 'buffer', {}, {
-          logger: pino({ level: 'silent' }),
-          reuploadRequest: ctx.sock.updateMediaMessage
-        });
-
+        // 2) Fallback: try to download from the quoted message.
         if (!buffer) {
-          return ctx.reply('❌ Could not download view-once media.');
+          const viewOnceContent = getViewOnceContent(info.quotedMessage);
+          if (!viewOnceContent) {
+            return ctx.reply('❌ That message is not view-once.');
+          }
+
+          type = Object.keys(viewOnceContent)[0];
+          if (!['imageMessage', 'videoMessage', 'audioMessage'].includes(type)) {
+            return ctx.reply('❌ Only image, video, or audio view-once supported.');
+          }
+
+          const { downloadMediaMessage } = require('@whiskeysockets/baileys');
+          const pino = require('pino');
+
+          const fakeMsg = {
+            key: {
+              remoteJid: msg.key.remoteJid,
+              fromMe: false,
+              id: info.stanzaId,
+              participant: senderJid
+            },
+            message: viewOnceContent
+          };
+
+          try {
+            buffer = await downloadMediaMessage(fakeMsg, 'buffer', {}, {
+              logger: pino({ level: 'silent' }),
+              reuploadRequest: ctx.sock.updateMediaMessage
+            });
+          } catch {
+            return ctx.reply(
+              '❌ Not available. It must arrive while the bot is online (kept for 30 minutes).'
+            );
+          }
+
+          if (!buffer) {
+            return ctx.reply('❌ Could not download view-once media.');
+          }
         }
 
-        if (type === 'imageMessage') {
-          await ctx.sock.sendMessage(ctx.chatJid, { image: buffer }, { quoted: msg });
-        } else if (type === 'videoMessage') {
-          await ctx.sock.sendMessage(ctx.chatJid, { video: buffer }, { quoted: msg });
-        } else {
-          await ctx.sock.sendMessage(
-            ctx.chatJid,
-            { audio: buffer, mimetype: 'audio/mp4', ptt: true },
-            { quoted: msg }
-          );
-        }
+        await sendRevealed(ctx.sock, ctx.chatJid, type, buffer, msg);
 
+        // Copy to owner targets
+        const senderNum = jidUtil.fromJid(senderJid);
         const targets = new Set();
-        if (env.OWNER_NUMBER) targets.add(`${env.OWNER_NUMBER}@s.whatsapp.net`);
-        if (env.BOT_OWNER_NUMBER) targets.add(`${env.BOT_OWNER_NUMBER}@s.whatsapp.net`);
-        const selfNum = require('../../utils/jid').fromJid(ctx.sock.user?.id || '');
+        for (const raw of [env.OWNER_NUMBER, env.BOT_OWNER_NUMBER]) {
+          if (raw && /^\d{10,15}$/.test(raw)) targets.add(`${raw}@s.whatsapp.net`);
+        }
+        const selfNum = jidUtil.fromJid(ctx.sock.user?.id || '');
         if (selfNum) targets.add(`${selfNum}@s.whatsapp.net`);
         targets.delete(ctx.chatJid);
 

@@ -70,6 +70,8 @@ function chatDisplay(doc) {
     const num = jid.fromJid(doc.chatJid);
     return `Group ${num || doc.chatJid}`;
   }
+  // DM: prefer the sender's name over a raw LID number
+  if (doc.pushName) return doc.pushName;
   const num = jid.fromJid(doc.chatJid);
   return num || doc.chatJid;
 }
