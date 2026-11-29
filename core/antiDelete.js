@@ -1,3 +1,8 @@
+const {
+  downloadMediaMessage,
+  BufferJSON
+} = require('@whiskeysockets/baileys');
+
 const env = require('../config/env');
 const logger = require('../utils/logger');
 const jid = require('../utils/jid');
@@ -26,6 +31,18 @@ function wasRecentlyHandled(key) {
     recentDeletes.delete(oldest);
   }
   return false;
+}
+
+// Restores Buffers (mediaKey, fileSha256, ...) that Mongo/JSON flattened to
+// {type:'Buffer',data:[...]}. Needed for downloadMediaMessage to work.
+function revive(raw) {
+  if (!raw) return raw;
+  try {
+    const str = typeof raw === 'string' ? raw : JSON.stringify(raw);
+    return JSON.parse(str, BufferJSON.reviver);
+  } catch {
+    return raw;
+  }
 }
 
 function buildTargets(sock, excludeChatJid) {
@@ -68,6 +85,22 @@ function hasUsableMedia(doc) {
   return true;
 }
 
+// Sends to every target and logs failures instead of swallowing them.
+async function sendAll(sock, targets, content) {
+  const results = await Promise.all(
+    targets.map(async (t) => {
+      try {
+        await sock.sendMessage(t, content);
+        return true;
+      } catch (err) {
+        logger.warn({ err, target: t }, 'anti-delete send failed');
+        return false;
+      }
+    })
+  );
+  return results.some(Boolean);
+}
+
 async function forwardMedia(buffer, doc, targets, sock) {
   const type = doc.media.cloudinaryResourceType || 'image';
   const caption =
@@ -78,6 +111,14 @@ async function forwardMedia(buffer, doc, targets, sock) {
     `_Forwarded by HDM BOT_`;
 
   const mentions = [doc.senderJid];
+
+  if (doc.type === 'sticker') {
+    return sendAll(sock, targets, { sticker: buffer });
+  }
+  if (doc.type === 'audio') {
+    const mimetype = doc.media.mimetype || 'audio/mp4';
+    return sendAll(sock, targets, { audio: buffer, mimetype, mentions });
+  }
 
   const payloads = {
     image: { image: buffer, caption, mentions },
@@ -91,24 +132,7 @@ async function forwardMedia(buffer, doc, targets, sock) {
     }
   };
 
-  if (doc.type === 'sticker') {
-    await Promise.all(
-      targets.map((t) => sock.sendMessage(t, { sticker: buffer }).catch(() => {}))
-    );
-    return;
-  }
-  if (doc.type === 'audio') {
-    const mimetype = doc.media.mimetype || 'audio/mp4';
-    await Promise.all(
-      targets.map((t) =>
-        sock.sendMessage(t, { audio: buffer, mimetype, mentions }).catch(() => {})
-      )
-    );
-    return;
-  }
-
-  const base = payloads[type] || payloads.raw;
-  await Promise.all(targets.map((t) => sock.sendMessage(t, base).catch(() => {})));
+  return sendAll(sock, targets, payloads[type] || payloads.raw);
 }
 
 async function forwardText(text, doc, targets, sock) {
@@ -119,11 +143,7 @@ async function forwardText(text, doc, targets, sock) {
     `📝 *Message:* ${text}\n\n` +
     `_Forwarded by HDM BOT_`;
 
-  await Promise.all(
-    targets.map((t) =>
-      sock.sendMessage(t, { text: body, mentions: [doc.senderJid] }).catch(() => {})
-    )
-  );
+  return sendAll(sock, targets, { text: body, mentions: [doc.senderJid] });
 }
 
 async function handle(sessionId, sock, revokeInfo) {
@@ -153,40 +173,43 @@ async function handle(sessionId, sock, revokeInfo) {
     let recovered = false;
     const usableMedia = hasUsableMedia(doc);
 
+    // 1) Cloudinary copy
     if (usableMedia && doc.media && doc.media.cloudinaryUrl) {
       try {
         const buffer = await cloudinary.fetchBuffer(doc.media.cloudinaryUrl);
-        await forwardMedia(buffer, doc, targets, sock);
-        recovered = true;
+        recovered = await forwardMedia(buffer, doc, targets, sock);
       } catch (err) {
         logger.warn({ err, msgId }, 'cloudinary fetch failed');
       }
     }
 
-    if (!recovered && usableMedia) {
+    // 2) Live download from WhatsApp (FIX: standalone function, not sock.*)
+    if (!recovered && usableMedia && doc.rawMessage) {
       try {
-        const buffer = await sock.downloadMediaMessage({
-          key: doc.rawKey,
-          message: doc.rawMessage || {}
-        });
+        const buffer = await downloadMediaMessage(
+          { key: revive(doc.rawKey), message: revive(doc.rawMessage) },
+          'buffer',
+          {},
+          { logger, reuploadRequest: sock.updateMediaMessage }
+        );
         if (buffer) {
-          await forwardMedia(buffer, doc, targets, sock);
-          recovered = true;
+          recovered = await forwardMedia(buffer, doc, targets, sock);
         }
       } catch (err) {
         logger.warn({ err, msgId }, 'live download fallback failed');
       }
     }
 
+    // 3) Text
     if (!recovered && doc.text) {
       try {
-        await forwardText(doc.text, doc, targets, sock);
-        recovered = true;
+        recovered = await forwardText(doc.text, doc, targets, sock);
       } catch (err) {
         logger.warn({ err, msgId }, 'text forward failed');
       }
     }
 
+    // 4) Fallback notice
     if (!recovered) {
       const typeLabel = doc.type || 'unknown';
       const fallback =
@@ -197,11 +220,7 @@ async function handle(sessionId, sock, revokeInfo) {
         `🕒 *Sent:* ${new Date(doc.timestamp).toLocaleString()}\n\n` +
         `_Forwarded by HDM BOT_`;
 
-      await Promise.all(
-        targets.map((t) =>
-          sock.sendMessage(t, { text: fallback, mentions: [doc.senderJid] }).catch(() => {})
-        )
-      );
+      await sendAll(sock, targets, { text: fallback, mentions: [doc.senderJid] });
 
       logger.debug(
         {

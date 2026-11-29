@@ -7,7 +7,8 @@ const {
   default: makeWASocket,
   fetchLatestBaileysVersion,
   makeCacheableSignalKeyStore,
-  Browsers
+  Browsers,
+  BufferJSON
 } = require('@whiskeysockets/baileys');
 
 const env = require('../config/env');
@@ -17,10 +18,37 @@ const state = require('./state');
 const connectionHandler = require('./handlers/connection');
 const messageHandler = require('./handlers/message');
 const Session = require('../models/Session');
+const Message = require('../models/Message');
 
 const sessions = new Map();
 const connecting = new Map();
-const silentLogger = pino({ level: 'silent' });
+// Set BAILEYS_LOG_LEVEL=silent in production once things are stable.
+const baileysLogger = pino({ level: process.env.BAILEYS_LOG_LEVEL || 'warn' });
+
+// Messages the bot itself sent, per session. WhatsApp asks for these again
+// (retry receipts) when the recipient can't decrypt; getMessage must return them.
+const SENT_CACHE_MAX = 1000;
+const sentCaches = new Map();
+
+function getSentCache(sessionId) {
+  let c = sentCaches.get(sessionId);
+  if (!c) {
+    c = new Map();
+    sentCaches.set(sessionId, c);
+  }
+  return c;
+}
+
+function reviveMessage(raw) {
+  if (!raw) return undefined;
+  try {
+    // Restores Buffers that were flattened to {type:'Buffer',data:[...]} in Mongo.
+    const str = typeof raw === 'string' ? raw : JSON.stringify(raw);
+    return JSON.parse(str, BufferJSON.reviver);
+  } catch {
+    return raw && typeof raw === 'object' ? raw : undefined;
+  }
+}
 
 function normalizeSessionId(sessionId) {
   return String(sessionId || '').trim().toLowerCase();
@@ -32,6 +60,16 @@ function sessionDir(sessionId) {
 
 function ensureDir(dir) {
   if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+}
+
+function killSocket(sock, reason) {
+  if (!sock) return;
+  try {
+    sock.ev.removeAllListeners();
+  } catch {}
+  try {
+    sock.end(new Error(reason));
+  } catch {}
 }
 
 async function ensureSessionDoc(sessionId) {
@@ -116,12 +154,9 @@ async function onConnected(sessionId, phoneNumber) {
 
 async function onLoggedOut(sessionId) {
   const runtime = sessions.get(sessionId);
-  if (runtime && runtime.sock) {
-    try {
-      runtime.sock.end(new Error('logged out'));
-    } catch {}
-  }
+  if (runtime && runtime.sock) killSocket(runtime.sock, 'logged out');
   sessions.delete(sessionId);
+  sentCaches.delete(sessionId);
   state.clearSession(sessionId);
 
   try {
@@ -182,6 +217,12 @@ async function connect(sessionIdRaw) {
   const previous = sessions.get(sessionId);
   const lastQR = previous?.qr || null;
 
+  // FIX: never leave an old socket alive on the same credentials.
+  // Two live sockets on one session cause Bad MAC / "Waiting for this message".
+  if (previous && previous.sock) {
+    killSocket(previous.sock, 'replaced by new connection');
+  }
+
   const runtime = {
     sock: null,
     status: 'connecting',
@@ -216,13 +257,15 @@ async function connect(sessionIdRaw) {
 
     logger.info({ sessionId, baileys: version.join('.') }, 'connecting session');
 
+    const sentCache = getSentCache(sessionId);
+
     const sock = makeWASocket({
       version,
-      logger: silentLogger,
+      logger: baileysLogger,
       printQRInTerminal: false,
       auth: {
         creds: authState.creds,
-        keys: makeCacheableSignalKeyStore(authState.keys, silentLogger)
+        keys: makeCacheableSignalKeyStore(authState.keys, baileysLogger)
       },
       browser: Browsers.ubuntu('Chrome'),
       generateHighQualityLinkPreview: true,
@@ -230,8 +273,35 @@ async function connect(sessionIdRaw) {
       syncFullHistory: false,
       keepAliveIntervalMs: 25000,
       connectTimeoutMs: 60000,
-      defaultQueryTimeoutMs: 60000
+      defaultQueryTimeoutMs: 60000,
+
+      // FIX: answer WhatsApp's retry requests. Without this the recipient
+      // is stuck on "Waiting for this message".
+      getMessage: async (key) => {
+        try {
+          const sent = sentCache.get(key.id);
+          if (sent) return sent;
+          const doc = await Message.findOne({ sessionId, msgId: key.id }).lean();
+          return reviveMessage(doc?.rawMessage);
+        } catch (err) {
+          logger.warn({ err, sessionId, msgId: key?.id }, 'getMessage failed');
+          return undefined;
+        }
+      }
     });
+
+    // FIX: remember everything the bot sends so retries can be served.
+    const origSend = sock.sendMessage.bind(sock);
+    sock.sendMessage = async (jid, content, options) => {
+      const sent = await origSend(jid, content, options);
+      if (sent && sent.key && sent.key.id && sent.message) {
+        sentCache.set(sent.key.id, sent.message);
+        while (sentCache.size > SENT_CACHE_MAX) {
+          sentCache.delete(sentCache.keys().next().value);
+        }
+      }
+      return sent;
+    };
 
     runtime.sock = sock;
 
@@ -301,10 +371,11 @@ async function disconnect(sessionIdRaw, { logout = false } = {}) {
   if (runtime.sock) {
     try {
       if (logout) await runtime.sock.logout();
-      else runtime.sock.end(new Error('disconnect'));
     } catch {}
+    killSocket(runtime.sock, 'disconnect');
   }
   sessions.delete(sessionId);
+  sentCaches.delete(sessionId);
   state.clearSession(sessionId);
   socket.emitSessionStatus({ sessions: listSessions() });
 }
@@ -319,12 +390,11 @@ async function deleteSession(sessionIdRaw) {
 }
 
 async function shutdownAll() {
-  for (const [sessionId, runtime] of sessions) {
-    try {
-      if (runtime.sock) runtime.sock.end(new Error('shutdown'));
-    } catch {}
+  for (const [, runtime] of sessions) {
+    if (runtime.sock) killSocket(runtime.sock, 'shutdown');
   }
   sessions.clear();
+  sentCaches.clear();
   connecting.clear();
 }
 
