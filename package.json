@@ -12,13 +12,22 @@
     "build:start": "npm run build && npm start",
     "restart": "npm run build && npm start"
   },
-  "keywords": ["whatsapp", "bot", "baileys", "hdm", "multi-session", "mongodb", "cloudinary", "redis"],
+  "keywords": [
+    "whatsapp",
+    "bot",
+    "baileys",
+    "hdm",
+    "multi-session",
+    "mongodb",
+    "cloudinary",
+    "redis"
+  ],
   "author": "Davix HDM",
   "license": "MIT",
   "dependencies": {
     "@ecync/wsm": "^1.0.1",
     "@hapi/boom": "^10.0.1",
-    "@whiskeysockets/baileys": "^6.7.9",
+    "@whiskeysockets/baileys": "7.0.0-rc14",
     "axios": "^1.7.9",
     "bcryptjs": "^2.4.3",
     "cloudinary": "^2.5.1",
